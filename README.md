@@ -1,5 +1,11 @@
 # WaveDiT: Distribution-Aware Wavelet Flow Matching for Efficient 3D Brain MRI Synthesis
 
+> ⚙️ **Development fork.** This is the active development version of WaveDiT, maintained by
+> Danilo Danese ([@danesed](https://github.com/danesed)). It may move ahead of or diverge
+> from the official, stable release, which lives at
+> **[sisinflab/WaveDiT](https://github.com/sisinflab/WaveDiT)**; use that one to reproduce
+> the paper.
+
 <p align="center">
   <a href="https://huggingface.co/spaces/danesed/WaveDiT-demo"><img alt="Try the demo on Hugging Face Spaces" src="https://img.shields.io/badge/%F0%9F%A4%97%20Demo-Try%20on%20Spaces-ff9d00?style=for-the-badge"></a>
   <a href="https://github.com/sisinflab/WaveDiT/tree/macos-app"><img alt="WaveDiT Studio for macOS" src="https://img.shields.io/badge/WaveDiT%20Studio-macOS%20app-000000?style=for-the-badge&logo=apple&logoColor=white"></a>
