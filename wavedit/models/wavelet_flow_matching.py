@@ -63,6 +63,13 @@ class WaveletFlowMatching(nn.Module):
         null_conditions: dict | None = None,
         flow_formulation: str = "rectified",
         morpheus_scale: float = 1.0,
+        patch_embed: str = "linear",
+        patch_decode: str = "linear",
+        patch_embed_band_mult: int = 8,
+        hf_decode: str = "none",
+        hf_model_channels: int = 64,
+        hf_num_blocks: int = 3,
+        hf_max_freqs: int = 8,
     ):
         super().__init__()
         self.latent_channels = latent_channels
@@ -104,6 +111,13 @@ class WaveletFlowMatching(nn.Module):
             latent_shape=latent_shape,
             initial_slice_hw=(latent_shape[2], latent_shape[3]),
             freq_hint_dim=latent_channels,
+            patch_embed=patch_embed,
+            patch_decode=patch_decode,
+            patch_embed_band_mult=patch_embed_band_mult,
+            hf_decode=hf_decode,
+            hf_model_channels=hf_model_channels,
+            hf_num_blocks=hf_num_blocks,
+            hf_max_freqs=hf_max_freqs,
         )
         logger.info("WaveletFlowMatching ready (flow=%s, conditions=%s).",
                     self.flow_formulation, list(self.condition_config))

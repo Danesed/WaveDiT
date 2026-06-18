@@ -717,6 +717,178 @@ class TokenSplit(nn.Module):
         return torch.lerp(skip.to(x.dtype), x, weight)
 
 
+class OverlapPatchMerge(TokenMerge):
+    """Band-grouped overlapping-convolution patch embedding.
+
+    Drop-in for the flat-linear ``TokenMerge`` used as ``patch_in``: it keeps the
+    parent linear projection (so a warm-started ``patch_in.proj.weight`` still loads)
+    and adds a zero-init overlapping-conv residual that gives the token intra-patch
+    and cross-boundary spatial structure. The conv is depthwise per input channel
+    (band-grouped), so it never smears the wavelet bands into each other, then a
+    zero-init pointwise conv mixes bands into the token width. Because the pointwise
+    conv starts at zero, the module is bit-identical to the parent linear at init.
+
+    Input/output are channels-last ``(..., H, W, C)`` -> ``(..., H/ph, W/pw, width)``.
+    """
+
+    def __init__(self, in_features, out_features, patch_size=(8, 8), band_mult=8):
+        super().__init__(in_features, out_features, patch_size)
+        hidden = in_features * band_mult
+        # Overlapping window: kernel 2P-1, stride P, padding P-1, so adjacent tokens
+        # overlap by half their area (PVTv2-style). Depthwise -> band-grouped.
+        kh, kw = 2 * self.h - 1, 2 * self.w - 1
+        self.conv_dw = nn.Conv2d(
+            in_features, hidden, kernel_size=(kh, kw), stride=(self.h, self.w),
+            padding=(self.h - 1, self.w - 1), groups=in_features, bias=False,
+        )
+        self.conv_act = nn.GELU()
+        self.conv_pw = nn.Conv2d(hidden, out_features, kernel_size=1, bias=False)
+        nn.init.zeros_(self.conv_pw.weight)  # residual starts at zero -> init-parity
+
+    def forward(self, x):
+        merged = super().forward(x)  # (..., H/ph, W/pw, out)  flat-linear token
+        lead = x.shape[:-3]
+        h, w, c = x.shape[-3:]
+        xc = x.reshape(-1, h, w, c).permute(0, 3, 1, 2)  # (N, C, H, W)
+        res = self.conv_pw(self.conv_act(self.conv_dw(xc)))  # (N, out, H/ph, W/pw)
+        res = res.permute(0, 2, 3, 1).reshape(*lead, merged.shape[-3], merged.shape[-2], merged.shape[-1])
+        return merged + res.to(merged.dtype)
+
+
+class PixelShufflePatchSplit(TokenSplitWithoutSkip):
+    """Sub-pixel (depth-to-space) patch decoding.
+
+    Drop-in for the flat-linear ``TokenSplitWithoutSkip`` used as ``patch_out``: it
+    keeps the parent (zero-init) linear projection and adds a zero-init pixel-shuffle
+    residual so one token no longer has to paint an entire ph x pw block from a single
+    flat vector. A depthwise 3x3 conv gives the token-grid features spatial structure,
+    a zero-init pointwise conv produces ``out_features * r^2`` channels, and
+    ``PixelShuffle(r)`` reshapes them into spatially-structured intra-patch detail
+    (ESPCN-style). Both the parent and the residual head start at zero, so the module
+    is bit-identical (all-zero velocity) at init.
+
+    Requires a square patch (ph == pw). Input/output are channels-last
+    ``(..., H/ph, W/pw, width)`` -> ``(..., H, W, out_features)``.
+    """
+
+    def __init__(self, in_features, out_features, patch_size=(8, 8)):
+        super().__init__(in_features, out_features, patch_size)
+        if self.h != self.w:
+            raise ValueError(f"PixelShufflePatchSplit needs a square patch, got {patch_size}.")
+        r = self.h
+        self.head_dw = nn.Conv2d(in_features, in_features, kernel_size=3, padding=1,
+                                 groups=in_features, bias=False)
+        self.head_act = nn.GELU()
+        self.head_pw = nn.Conv2d(in_features, out_features * r * r, kernel_size=1, bias=False)
+        nn.init.zeros_(self.head_pw.weight)  # residual starts at zero -> init-parity
+        self.shuffle = nn.PixelShuffle(r)
+
+    def forward(self, x):
+        flat = super().forward(x)  # (..., H, W, out)  flat-linear decode
+        lead = x.shape[:-3]
+        h, w, c = x.shape[-3:]
+        xc = x.reshape(-1, h, w, c).permute(0, 3, 1, 2)  # (N, width, H/ph, W/pw)
+        res = self.shuffle(self.head_pw(self.head_act(self.head_dw(xc))))  # (N, out, H, W)
+        res = res.permute(0, 2, 3, 1).reshape(*lead, flat.shape[-3], flat.shape[-2], flat.shape[-1])
+        return flat + res.to(flat.dtype)
+
+
+def _modulate(x, shift, scale):
+    return x * (1 + scale) + shift
+
+
+class _NerfEmbedder(nn.Module):
+    """Embed each sub-voxel: its noised value concatenated with a DCT coordinate code
+    of its position within the patch (DeCo / PixNerD, arXiv:2511.19365)."""
+
+    def __init__(self, in_channels, hidden, max_freqs):
+        super().__init__()
+        self.max_freqs = max_freqs
+        self.embedder = Linear(in_channels + max_freqs ** 2, hidden, bias=True)
+        self._cache = {}
+
+    def _dct(self, p, device, dtype):
+        key = (p, device, dtype)
+        if key not in self._cache:
+            pos = torch.linspace(0, 1, p, device=device, dtype=dtype)
+            pos_y, pos_x = torch.meshgrid(pos, pos, indexing="ij")
+            pos_x = pos_x.reshape(-1, 1, 1)
+            pos_y = pos_y.reshape(-1, 1, 1)
+            freqs = torch.linspace(0, self.max_freqs, self.max_freqs, device=device, dtype=dtype)
+            fx, fy = freqs[None, :, None], freqs[None, None, :]
+            coeffs = (1 + fx * fy) ** -1
+            dct = (torch.cos(pos_x * fx * math.pi) * torch.cos(pos_y * fy * math.pi) * coeffs)
+            self._cache[key] = dct.reshape(1, -1, self.max_freqs ** 2)
+        return self._cache[key]
+
+    def forward(self, inputs):  # inputs: (BL, p2, in_channels)
+        bl, p2, _ = inputs.shape
+        p = int(round(p2 ** 0.5))
+        dct = self._dct(p, inputs.device, inputs.dtype).expand(bl, -1, -1)
+        return self.embedder(torch.cat([inputs, dct], dim=-1))
+
+
+class _ResBlockAdaLN(nn.Module):
+    """Per-sub-voxel residual MLP, AdaLN-modulated by the coarse-token condition."""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.in_ln = nn.LayerNorm(channels, eps=1e-6)
+        self.mlp = nn.Sequential(Linear(channels, channels), nn.SiLU(), Linear(channels, channels))
+        self.adaLN = nn.Sequential(nn.SiLU(), Linear(channels, 3 * channels))
+
+    def forward(self, x, y):
+        shift, scale, gate = self.adaLN(y).chunk(3, dim=-1)
+        h = self.mlp(_modulate(self.in_ln(x), shift, scale))
+        return x + gate * h
+
+
+class DeCoHFDecodeHead(nn.Module):
+    """DeCo high-frequency decode branch (arXiv:2511.19365).
+
+    Keeps the hourglass as the low-frequency / semantic stream and adds a per-sub-voxel
+    coordinate-MLP decoder that reads the FULL-RESOLUTION noised input (the lever DeCo's
+    ablation shows is required for HF: a coarse-grid-only decode plateaus). Each sub-voxel
+    embeds its noised value + a DCT coordinate code, then passes through residual MLP
+    blocks AdaLN-modulated by the per-sub-voxel projection of its coarse token's semantic
+    vector. Predicts a velocity residual added to the patch decode. The final layer is
+    zero-init, so at initialization the branch is identity (bit-identical baseline, and a
+    PI-resized / pixel-shuffle warm-start still loads).
+
+    Channels-last: x_in (N, H, W, in_channels), s (N, H/ph, W/pw, cond_dim) ->
+    (N, H, W, out_channels).
+    """
+
+    def __init__(self, in_channels, out_channels, cond_dim, patch_size, model_channels=64, num_blocks=3, max_freqs=8):
+        super().__init__()
+        self.ph, self.pw = patch_size
+        self.p2 = self.ph * self.pw
+        self.embed = _NerfEmbedder(in_channels, model_channels, max_freqs)
+        self.cond_embed = Linear(cond_dim, self.p2 * model_channels, bias=True)
+        self.blocks = nn.ModuleList([_ResBlockAdaLN(model_channels) for _ in range(num_blocks)])
+        self.out_norm = nn.LayerNorm(model_channels, elementwise_affine=False, eps=1e-6)
+        self.out_linear = Linear(model_channels, out_channels, bias=True)
+        # Zero-init the AdaLN gates (each block identity at init) and the output layer
+        # (whole branch outputs zero at init -> init-parity / warm-start safe).
+        for b in self.blocks:
+            nn.init.zeros_(b.adaLN[-1].weight)
+            nn.init.zeros_(b.adaLN[-1].bias)
+        nn.init.zeros_(self.out_linear.weight)
+        nn.init.zeros_(self.out_linear.bias)
+
+    def forward(self, x_in, s):
+        n, H, W, _ = x_in.shape
+        ht, wt = s.shape[-3], s.shape[-2]
+        sub = rearrange(x_in, "n (ht ph) (wt pw) c -> (n ht wt) (ph pw) c", ph=self.ph, pw=self.pw)
+        x = self.embed(sub)                                   # (BL, p2, model_channels)
+        y = self.cond_embed(s.reshape(n * ht * wt, -1)).view(n * ht * wt, self.p2, -1)
+        for blk in self.blocks:
+            x = blk(x, y)
+        x = self.out_linear(self.out_norm(x))                 # (BL, p2, out_channels)
+        return rearrange(x, "(n ht wt) (ph pw) c -> n (ht ph) (wt pw) c",
+                         n=n, ht=ht, wt=wt, ph=self.ph, pw=self.pw)
+
+
 # Configuration
 
 @dataclass
@@ -761,11 +933,18 @@ class MappingSpec:
 # Model class
 
 class ImageTransformerDenoiserModelV2(nn.Module):
-    def __init__(self, levels, mapping, in_channels, out_channels, patch_size, num_classes=0, mapping_cond_dim=0, initial_slice_hw=(112, 112)):
+    def __init__(self, levels, mapping, in_channels, out_channels, patch_size, num_classes=0, mapping_cond_dim=0, initial_slice_hw=(112, 112),
+                 patch_embed="linear", patch_decode="linear", patch_embed_band_mult=8,
+                 hf_decode="none", hf_model_channels=64, hf_num_blocks=3, hf_max_freqs=8):
         super().__init__()
         self.num_classes = num_classes
 
-        self.patch_in = TokenMerge(in_channels, levels[0].width, patch_size)
+        if patch_embed == "overlap_conv":
+            self.patch_in = OverlapPatchMerge(in_channels, levels[0].width, patch_size, band_mult=patch_embed_band_mult)
+        elif patch_embed == "linear":
+            self.patch_in = TokenMerge(in_channels, levels[0].width, patch_size)
+        else:
+            raise ValueError(f"unsupported patch_embed '{patch_embed}' (linear | overlap_conv)")
 
         self.time_emb = layers.FourierFeatures(1, mapping.width)
         self.time_in_proj = Linear(mapping.width, mapping.width, bias=False)
@@ -802,8 +981,22 @@ class ImageTransformerDenoiserModelV2(nn.Module):
         self.splits = nn.ModuleList([TokenSplit(spec_2.width, spec_1.width) for spec_1, spec_2 in zip(levels[:-1], levels[1:])])
 
         self.out_norm = RMSNorm(levels[0].width)
-        self.patch_out = TokenSplitWithoutSkip(levels[0].width, out_channels, patch_size)
+        if patch_decode == "pixel_shuffle":
+            self.patch_out = PixelShufflePatchSplit(levels[0].width, out_channels, patch_size)
+        elif patch_decode == "linear":
+            self.patch_out = TokenSplitWithoutSkip(levels[0].width, out_channels, patch_size)
+        else:
+            raise ValueError(f"unsupported patch_decode '{patch_decode}' (linear | pixel_shuffle)")
         nn.init.zeros_(self.patch_out.proj.weight)
+
+        if hf_decode == "deco":
+            self.hf_head = DeCoHFDecodeHead(in_channels, out_channels, levels[0].width, patch_size,
+                                            model_channels=hf_model_channels, num_blocks=hf_num_blocks,
+                                            max_freqs=hf_max_freqs)
+        elif hf_decode == "none":
+            self.hf_head = None
+        else:
+            raise ValueError(f"unsupported hf_decode '{hf_decode}' (none | deco)")
 
     def param_groups(self, base_lr=5e-4, mapping_lr_scale=1 / 3):
         wd = filter_params(lambda tags: "wd" in tags and "mapping" not in tags, self)
@@ -821,6 +1014,7 @@ class ImageTransformerDenoiserModelV2(nn.Module):
     def forward(self, x, sigma, aug_cond=None, class_cond=None, mapping_cond=None, d_c=None):
         # Patching
         x = x.movedim(-3, -1)
+        x_in = x  # full-resolution noised input, kept for the DeCo HF decode branch
         x = self.patch_in(x)
         # TODO: pixel aspect ratio for nonsquare patches
         pos = make_axial_pos(x.shape[-3], x.shape[-2], device=x.device).view(x.shape[-3], x.shape[-2], 2)
@@ -856,7 +1050,10 @@ class ImageTransformerDenoiserModelV2(nn.Module):
 
         # Unpatching
         x = self.out_norm(x)
+        s_tokens = x  # coarse semantic tokens (N, H/ph, W/pw, width)
         x = self.patch_out(x)
+        if self.hf_head is not None:
+            x = x + self.hf_head(x_in, s_tokens)
         x = x.movedim(-1, -3)
 
         return x

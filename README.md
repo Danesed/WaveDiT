@@ -43,6 +43,27 @@ sampling across frequency bands.
 - **Conditional synthesis**: numeric and categorical metadata (e.g. age), with classifier-free guidance.
 - **Single-file configs**: one YAML fully describes a run; checkpoints are self-contained for generation.
 
+## Developing (dev fork)
+
+This fork differs from `main` in the token representation defaults. Two knobs in
+`model:` control it:
+
+| Knob | main | dev default | Cost | Effect |
+| --- | --- | --- | --- | --- |
+| `patch_embed` / `patch_decode` (**TokenRep**) | `linear` / `linear` | **`overlap_conv` / `pixel_shuffle`** | free at train time | band-grouped overlapping conv stem + depth-to-space decode head, as zero-init residuals |
+| `hf_decode` (**DeCo**) | `none` | `none` (opt-in) | **~2x training + extra inference** | per-sub-voxel coordinate-MLP that decodes the full-resolution input and adds an HF velocity residual |
+
+- **TokenRep is ON by default.** Both `overlap_conv` and `pixel_shuffle` are added as
+  zero-gated residual branches, so they cost nothing at init and are warm-start safe:
+  a `linear` paper-baseline checkpoint loads with an **identical forward output** (it just
+  reports 4 benign `missing` keys for the zero residuals). Set both back to `linear` for
+  the exact paper baseline.
+- **DeCo is opt-in.** Enable it with `model.hf_decode: deco`. `build_model` logs a warning
+  that it roughly doubles training time (and adds inference cost). In a paired ablation
+  (same seed/data/epochs, only DeCo on/off) DeCo gave a small but statistically real
+  sharpness gain concentrated on high-frequency edges; for most uses TokenRep alone is
+  enough, so DeCo is left off by default.
+
 ## Morpheus: state-aware uncertainty
 
 Wavelet subbands are not statistically equal: the low-frequency approximation stays close to

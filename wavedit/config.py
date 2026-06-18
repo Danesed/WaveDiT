@@ -62,6 +62,22 @@ class ModelConfig:
     slice_embed_dim: int = 256
     flow: str = "cfm"
     morpheus_scale: float = 1.0
+    # Token representation. DEV-FORK DEFAULT: TokenRep ON ('overlap_conv' patch_embed +
+    # 'pixel_shuffle' patch_decode), which add zero-init residual structure to the token
+    # embed/decode. Both are warm-start safe and free at train time: a linear (paper-
+    # baseline) checkpoint still loads with an identical forward output (the residual
+    # branches are zero-gated; loading just reports 4 benign 'missing' keys). Set both
+    # back to 'linear' for the exact paper baseline.
+    patch_embed: str = "overlap_conv"       # linear | overlap_conv  (TokenRep, dev default)
+    patch_decode: str = "pixel_shuffle"     # linear | pixel_shuffle (TokenRep, dev default)
+    patch_embed_band_mult: int = 8          # overlap_conv hidden width = in_channels * this
+    # DeCo high-frequency decode branch (arXiv:2511.19365): a per-sub-voxel coordinate-MLP
+    # decoder that reads the full-resolution noised input and is AdaLN-conditioned on the
+    # coarse token, adding an HF velocity residual. Zero-init -> bit-identical when off.
+    hf_decode: str = "none"                 # none | deco
+    hf_model_channels: int = 64             # per-sub-voxel MLP width of the HF branch
+    hf_num_blocks: int = 3                  # residual MLP blocks in the HF branch
+    hf_max_freqs: int = 8                   # DCT coordinate-code frequencies (max_freqs^2 features)
     levels: list[dict] = field(default_factory=list)
     mapping: dict = field(default_factory=dict)
 
@@ -71,6 +87,22 @@ class ModelConfig:
             raise ValueError(f"model.patch_size must have 2 values, got {self.patch_size}")
         if self.flow not in FLOW_FORMULATIONS:
             raise ValueError(f"model.flow must be one of {FLOW_FORMULATIONS}, got '{self.flow}'")
+        if self.patch_embed not in ("linear", "overlap_conv"):
+            raise ValueError(f"model.patch_embed must be 'linear' or 'overlap_conv', got '{self.patch_embed}'")
+        if self.patch_decode not in ("linear", "pixel_shuffle"):
+            raise ValueError(f"model.patch_decode must be 'linear' or 'pixel_shuffle', got '{self.patch_decode}'")
+        if self.patch_decode == "pixel_shuffle" and self.patch_size[0] != self.patch_size[1]:
+            raise ValueError(f"patch_decode='pixel_shuffle' needs a square patch, got {self.patch_size}")
+        if int(self.patch_embed_band_mult) < 1:
+            raise ValueError(f"model.patch_embed_band_mult must be >= 1, got {self.patch_embed_band_mult}")
+        self.patch_embed_band_mult = int(self.patch_embed_band_mult)
+        if self.hf_decode not in ("none", "deco"):
+            raise ValueError(f"model.hf_decode must be 'none' or 'deco', got '{self.hf_decode}'")
+        self.hf_model_channels = int(self.hf_model_channels)
+        self.hf_num_blocks = int(self.hf_num_blocks)
+        self.hf_max_freqs = int(self.hf_max_freqs)
+        if self.hf_decode == "deco" and min(self.hf_model_channels, self.hf_num_blocks, self.hf_max_freqs) < 1:
+            raise ValueError("model.hf_* params must be >= 1 when hf_decode='deco'")
 
 
 @dataclass

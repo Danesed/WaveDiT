@@ -85,6 +85,13 @@ class DiT3DBackbone(nn.Module):
         latent_shape: tuple[int, int, int, int],
         initial_slice_hw: tuple[int, int],
         freq_hint_dim: int = 0,
+        patch_embed: str = "linear",
+        patch_decode: str = "linear",
+        patch_embed_band_mult: int = 8,
+        hf_decode: str = "none",
+        hf_model_channels: int = 64,
+        hf_num_blocks: int = 3,
+        hf_max_freqs: int = 8,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -127,10 +134,18 @@ class DiT3DBackbone(nn.Module):
             num_classes=0,
             mapping_cond_dim=self.mapping_cond_dim,
             initial_slice_hw=initial_slice_hw,
+            patch_embed=patch_embed,
+            patch_decode=patch_decode,
+            patch_embed_band_mult=patch_embed_band_mult,
+            hf_decode=hf_decode,
+            hf_model_channels=hf_model_channels,
+            hf_num_blocks=hf_num_blocks,
+            hf_max_freqs=hf_max_freqs,
         )
         logger.info(
-            "DiT3DBackbone: in=%d out=%d patch=%s conds=%s mapping_cond_dim=%d",
+            "DiT3DBackbone: in=%d out=%d patch=%s conds=%s mapping_cond_dim=%d embed=%s decode=%s hf=%s",
             in_channels, out_channels, tuple(patch_size), list(self.condition_config), self.mapping_cond_dim,
+            patch_embed, patch_decode, hf_decode,
         )
 
     def _embed_conditions(self, conditions: dict, batch_size: int, device, dtype) -> torch.Tensor | None:

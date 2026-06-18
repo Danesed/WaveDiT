@@ -37,6 +37,13 @@ def build_model(
             f"{cfg.model.patch_size}. Adjust data.image_size or model.patch_size."
         )
 
+    if cfg.model.hf_decode == "deco":
+        logger.warning(
+            "DeCo HF-decode branch ENABLED (model.hf_decode='deco'): expect ~2x longer "
+            "training and extra inference cost, for a small high-frequency/sharpness gain. "
+            "Use model.hf_decode='none' (the default) to train TokenRep only."
+        )
+
     return WaveletFlowMatching(
         latent_channels=LATENT_CHANNELS,
         patch_size=cfg.model.patch_size,
@@ -53,4 +60,11 @@ def build_model(
         null_conditions=null_conditions,
         flow_formulation=cfg.model.flow,
         morpheus_scale=cfg.model.morpheus_scale,
+        patch_embed=cfg.model.patch_embed,
+        patch_decode=cfg.model.patch_decode,
+        patch_embed_band_mult=cfg.model.patch_embed_band_mult,
+        hf_decode=cfg.model.hf_decode,
+        hf_model_channels=cfg.model.hf_model_channels,
+        hf_num_blocks=cfg.model.hf_num_blocks,
+        hf_max_freqs=cfg.model.hf_max_freqs,
     )
