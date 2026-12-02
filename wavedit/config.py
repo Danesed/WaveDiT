@@ -78,6 +78,12 @@ class ModelConfig:
     hf_model_channels: int = 64             # per-sub-voxel MLP width of the HF branch
     hf_num_blocks: int = 3                  # residual MLP blocks in the HF branch
     hf_max_freqs: int = 8                   # DCT coordinate-code frequencies (max_freqs^2 features)
+    # JiT x-prediction (arXiv:2511.13720): with 'x' the backbone predicts the clean wavelet
+    # latent x1_hat and the velocity is derived as v = (x1_hat - x_t) / max(1 - t, x_pred_t_eps),
+    # in training and in sampling. Needs flow='cfm' (x_t = t x1 + (1 - t) x0, t = 1 clean,
+    # the same convention as JiT). Default 'v' is the original velocity prediction, bit-exact.
+    prediction: str = "v"                   # v | x
+    x_pred_t_eps: float = 0.05              # clamp on 1 - t for the x -> v conversion
     levels: list[dict] = field(default_factory=list)
     mapping: dict = field(default_factory=dict)
 
@@ -103,6 +109,13 @@ class ModelConfig:
         self.hf_max_freqs = int(self.hf_max_freqs)
         if self.hf_decode == "deco" and min(self.hf_model_channels, self.hf_num_blocks, self.hf_max_freqs) < 1:
             raise ValueError("model.hf_* params must be >= 1 when hf_decode='deco'")
+        if self.prediction not in ("v", "x"):
+            raise ValueError(f"model.prediction must be 'v' or 'x', got '{self.prediction}'")
+        if self.prediction == "x" and self.flow != "cfm":
+            raise ValueError(f"model.prediction='x' needs model.flow='cfm', got '{self.flow}'")
+        self.x_pred_t_eps = float(self.x_pred_t_eps)
+        if not 0.0 < self.x_pred_t_eps < 1.0:
+            raise ValueError(f"model.x_pred_t_eps must be in (0, 1), got {self.x_pred_t_eps}")
 
 
 @dataclass

@@ -10,7 +10,8 @@ Pipeline
   path (``rectified`` | ``cfm`` | ``ot_fm``) defines the interpolant ``x_t`` and the
   target velocity. The latent is augmented with an energy channel (8 -> 9), Morpheus
   predicts per-channel log-variances, and the backbone predicts the velocity. The
-  loss is a Bayesian heteroscedastic-weighted velocity MSE.
+  loss is a Bayesian heteroscedastic-weighted velocity MSE. With ``prediction='x'``
+  (JiT) the backbone predicts the clean latent and the velocity is derived from it.
 * Sampling: integrate the probability-flow ODE from noise, optionally with
   classifier-free guidance and Morpheus uncertainty-minimisation guidance, then
   invert the wavelet transform back to image space.
@@ -70,6 +71,8 @@ class WaveletFlowMatching(nn.Module):
         hf_model_channels: int = 64,
         hf_num_blocks: int = 3,
         hf_max_freqs: int = 8,
+        prediction: str = "v",
+        x_pred_t_eps: float = 0.05,
     ):
         super().__init__()
         self.latent_channels = latent_channels
@@ -90,6 +93,16 @@ class WaveletFlowMatching(nn.Module):
                 raise ImportError("flow_formulation='ot_fm' requires the 'flow-matching' package.")
             self.ot_path = AffineProbPath(scheduler=CondOTScheduler())
 
+        # JiT x-prediction (arXiv:2511.13720). 'v' is the original velocity prediction.
+        if prediction not in ("v", "x"):
+            raise ValueError(f"prediction must be 'v' or 'x', got '{prediction}'.")
+        if prediction == "x" and self.flow_formulation != "cfm":
+            raise ValueError(f"prediction='x' requires flow_formulation='cfm', got '{self.flow_formulation}'.")
+        if not 0.0 < float(x_pred_t_eps) < 1.0:
+            raise ValueError(f"x_pred_t_eps must be in (0, 1), got {x_pred_t_eps}.")
+        self.prediction = prediction
+        self.x_pred_t_eps = float(x_pred_t_eps)
+
         # Morpheus sees the 8 wavelet channels + 1 energy channel and predicts a
         # log-variance per target channel.
         self.uncertainty = StateAwareUncertaintyScheduler(
@@ -100,7 +113,7 @@ class WaveletFlowMatching(nn.Module):
 
         self.backbone = DiT3DBackbone(
             in_channels=latent_channels + 1,   # 8 wavelet + 1 energy
-            out_channels=latent_channels,      # predict the 8-channel velocity
+            out_channels=latent_channels,      # predict the 8-channel velocity (or clean latent)
             patch_size=patch_size,
             levels_config=levels_config or [],
             mapping_config=mapping_config or {},
@@ -119,8 +132,8 @@ class WaveletFlowMatching(nn.Module):
             hf_num_blocks=hf_num_blocks,
             hf_max_freqs=hf_max_freqs,
         )
-        logger.info("WaveletFlowMatching ready (flow=%s, conditions=%s).",
-                    self.flow_formulation, list(self.condition_config))
+        logger.info("WaveletFlowMatching ready (flow=%s, prediction=%s, conditions=%s).",
+                    self.flow_formulation, self.prediction, list(self.condition_config))
 
     # ------------------------------------------------------------------ #
     # Helpers
@@ -136,6 +149,32 @@ class WaveletFlowMatching(nn.Module):
         lll = latent[:, :NUM_LLL_CHANNELS, ...]
         hf = torch.split(latent[:, NUM_LLL_CHANNELS:, ...], 1, dim=1)
         return (lll,) + tuple(hf)
+
+    def _to_velocity(self, out: torch.Tensor, z: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """Velocity from the backbone output.
+
+        ``prediction='v'``: the output already is the velocity. ``prediction='x'``: the
+        output is the clean latent ``x1_hat`` and, for ``z = t x1 + (1 - t) x0``,
+        ``v = (x1_hat - z) / max(1 - t, x_pred_t_eps)`` (JiT). ``z`` is the 8-channel
+        latent without the energy channel.
+        """
+        if self.prediction == "v":
+            return out
+        t_b = t.view(-1, *([1] * (z.dim() - 1)))
+        return (out - z) / (1.0 - t_b).clamp_min(self.x_pred_t_eps)
+
+    def _velocity_target(self, v_target: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """Training target for the active prediction space.
+
+        JiT divides the target by the same clamped ``1 - t`` as the prediction:
+        ``(x1 - x_t) / max(1 - t, eps) = (x1 - x0) * (1 - t) / max(1 - t, eps)``. The factor is
+        exactly 1 outside the clamp, so only the high-t region (``1 - t < eps``) changes,
+        where an exact clean-latent prediction now gets zero loss.
+        """
+        if self.prediction == "v":
+            return v_target
+        one_minus_t = 1.0 - t.view(-1, *([1] * (v_target.dim() - 1)))
+        return v_target * (one_minus_t / one_minus_t.clamp_min(self.x_pred_t_eps))
 
     def _weighted_velocity_loss(self, v_pred, v_target, log_vars_map, global_step, use_wandb):
         """Bayesian heteroscedastic velocity loss: 0.5 * exp(-s) * MSE + 0.5 * s."""
@@ -194,10 +233,11 @@ class WaveletFlowMatching(nn.Module):
     def loss(self, images: torch.Tensor, conditions: dict, global_step: int = 0, use_wandb_logging: bool = False):
         x1 = torch.cat(dwt_3d(images), dim=1)  # (B, 8, D/2, H/2, W/2)
         t, x_t, v_target = self._flow_targets(x1)
+        v_target = self._velocity_target(v_target, t)
 
         x_t_aug = self._augment_with_energy(x_t)
         log_vars_map, freq_hint = self.uncertainty(t, x_t_aug)
-        v_pred = self.backbone(x_t_aug, t, conditions, freq_hint=freq_hint)
+        v_pred = self._to_velocity(self.backbone(x_t_aug, t, conditions, freq_hint=freq_hint), x_t, t)
 
         loss, diagnostics = self._weighted_velocity_loss(v_pred, v_target, log_vars_map, global_step, use_wandb_logging)
 
@@ -272,10 +312,10 @@ class WaveletFlowMatching(nn.Module):
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                 z_aug = self._augment_with_energy(z)
                 _, hint = self.uncertainty(t, z_aug)
-                v_cond = self.backbone(z_aug, t, cond, freq_hint=hint)
+                v_cond = self._to_velocity(self.backbone(z_aug, t, cond, freq_hint=hint), z, t)
 
                 if cfg_scale != 1.0:
-                    v_uncond = self.backbone(z_aug, t, uncond, freq_hint=hint)
+                    v_uncond = self._to_velocity(self.backbone(z_aug, t, uncond, freq_hint=hint), z, t)
                     v = v_uncond + cfg_scale * (v_cond - v_uncond)
                     if cfg_rescale > 0.0:  # tame magnitude growth from strong guidance
                         std_cond = v_cond.std(dim=(1, 2, 3, 4), keepdim=True)

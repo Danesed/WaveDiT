@@ -67,4 +67,6 @@ def build_model(
         hf_model_channels=cfg.model.hf_model_channels,
         hf_num_blocks=cfg.model.hf_num_blocks,
         hf_max_freqs=cfg.model.hf_max_freqs,
+        prediction=cfg.model.prediction,
+        x_pred_t_eps=cfg.model.x_pred_t_eps,
     )

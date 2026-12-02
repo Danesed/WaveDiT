@@ -46,12 +46,13 @@ sampling across frequency bands.
 ## Developing (dev fork)
 
 This fork differs from `main` in the token representation defaults. Two knobs in
-`model:` control it:
+`model:` control it, and a third one switches the prediction space to JiT:
 
 | Knob | main | dev default | Cost | Effect |
 | --- | --- | --- | --- | --- |
 | `patch_embed` / `patch_decode` (**TokenRep**) | `linear` / `linear` | **`overlap_conv` / `pixel_shuffle`** | free at train time | band-grouped overlapping conv stem + depth-to-space decode head, as zero-init residuals |
 | `hf_decode` (**DeCo**) | `none` | `none` (opt-in) | **~2x training + extra inference** | per-sub-voxel coordinate-MLP that decodes the full-resolution input and adds an HF velocity residual |
+| `prediction` (**JiT**) | `v` | `v` (opt-in) | free | the backbone predicts the clean Haar latent, `v = (x1_hat - x_t) / max(1 - t, x_pred_t_eps)` |
 
 - **TokenRep is ON by default.** Both `overlap_conv` and `pixel_shuffle` are added as
   zero-gated residual branches, so they cost nothing at init and are warm-start safe:
@@ -63,6 +64,12 @@ This fork differs from `main` in the token representation defaults. Two knobs in
   (same seed/data/epochs, only DeCo on/off) DeCo gave a small but statistically real
   sharpness gain concentrated on high-frequency edges; for most uses TokenRep alone is
   enough, so DeCo is left off by default.
+- **JiT is opt-in.** Enable it with `model.prediction: x` (needs `flow: cfm`), or train
+  `configs/cfm_Base_jit.yaml`. Following JiT (arXiv:2511.13720), the backbone predicts the
+  clean wavelet latent and the velocity is derived from it, in training and in sampling; the
+  training target uses the same clamped `1 - t` (`x_pred_t_eps`, default 0.05). With the
+  default `v` the model is unchanged. A `v` checkpoint cannot be sampled as `x`: the
+  prediction space is stored in the checkpoint config and read back by `generate.py`.
 
 ## Morpheus: state-aware uncertainty
 
