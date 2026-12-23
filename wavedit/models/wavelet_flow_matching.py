@@ -29,7 +29,7 @@ import wandb
 from ..utils import get_logger
 from ..wavelets import dwt_3d, idwt_3d
 from .backbone import DiT3DBackbone
-from .sampling import integrate_ode
+from .sampling import DEFAULT_MULTISTEP_EVALS, integrate_ode
 from .uncertainty import StateAwareUncertaintyScheduler
 
 try:
@@ -150,18 +150,19 @@ class WaveletFlowMatching(nn.Module):
         hf = torch.split(latent[:, NUM_LLL_CHANNELS:, ...], 1, dim=1)
         return (lll,) + tuple(hf)
 
-    def _to_velocity(self, out: torch.Tensor, z: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    def _to_velocity(self, out: torch.Tensor, z: torch.Tensor, t: torch.Tensor,
+                     t_eps: float | None = None) -> torch.Tensor:
         """Velocity from the backbone output.
 
         ``prediction='v'``: the output already is the velocity. ``prediction='x'``: the
         output is the clean latent ``x1_hat`` and, for ``z = t x1 + (1 - t) x0``,
         ``v = (x1_hat - z) / max(1 - t, x_pred_t_eps)`` (JiT). ``z`` is the 8-channel
-        latent without the energy channel.
+        latent without the energy channel. ``t_eps`` replaces ``x_pred_t_eps`` (exact slope near t = 1 in sampling).
         """
         if self.prediction == "v":
             return out
         t_b = t.view(-1, *([1] * (z.dim() - 1)))
-        return (out - z) / (1.0 - t_b).clamp_min(self.x_pred_t_eps)
+        return (out - z) / (1.0 - t_b).clamp_min(self.x_pred_t_eps if t_eps is None else t_eps)
 
     def _velocity_target(self, v_target: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         """Training target for the active prediction space.
@@ -276,14 +277,24 @@ class WaveletFlowMatching(nn.Module):
         num_samples: int,
         raw_conditions: dict,
         cfg_scale: float = 1.0,
-        sampler: str = "heun",
+        sampler: str = "multistep",
         morpheus_scale: float | None = None,
         cfg_rescale: float = 0.7,
         autocast_dtype: "torch.dtype | None" = None,
+        num_steps: int | None = None,
     ) -> torch.Tensor:
+        """``num_steps``: evaluations of "multistep" (default 13) or uniform steps of "heun" and "euler" (default: the
+        model's ``num_flow_steps_sampling``). ``morpheus_scale`` None: guidance off with "multistep", which was only
+        validated without it, and the model's value with the other samplers."""
         self.backbone.eval()
         device = next(self.backbone.parameters()).device
-        guidance_scale = morpheus_scale if morpheus_scale is not None else self.morpheus_scale
+        multistep = sampler.lower() == "multistep"
+        if num_steps is None:
+            num_steps = DEFAULT_MULTISTEP_EVALS if multistep else self.num_flow_steps_sampling
+        guidance_scale = morpheus_scale if morpheus_scale is not None else (0.0 if multistep else self.morpheus_scale)
+
+        # The multistep solver rebuilds the clean estimate from the velocity, so x-prediction must not use the training clamp.
+        t_eps = 1e-6 if multistep else None
 
         # Match the training precision (default bf16) so inference does not silently
         # fall back to autocast's fp16 default, which under/overflows on the
@@ -312,10 +323,10 @@ class WaveletFlowMatching(nn.Module):
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                 z_aug = self._augment_with_energy(z)
                 _, hint = self.uncertainty(t, z_aug)
-                v_cond = self._to_velocity(self.backbone(z_aug, t, cond, freq_hint=hint), z, t)
+                v_cond = self._to_velocity(self.backbone(z_aug, t, cond, freq_hint=hint), z, t, t_eps)
 
                 if cfg_scale != 1.0:
-                    v_uncond = self._to_velocity(self.backbone(z_aug, t, uncond, freq_hint=hint), z, t)
+                    v_uncond = self._to_velocity(self.backbone(z_aug, t, uncond, freq_hint=hint), z, t, t_eps)
                     v = v_uncond + cfg_scale * (v_cond - v_uncond)
                     if cfg_rescale > 0.0:  # tame magnitude growth from strong guidance
                         std_cond = v_cond.std(dim=(1, 2, 3, 4), keepdim=True)
@@ -326,6 +337,6 @@ class WaveletFlowMatching(nn.Module):
 
             return v - dynamic_scale * u_grad
 
-        z_final = integrate_ode(velocity_fn, z0, self.num_flow_steps_sampling, sampler)
+        z_final = integrate_ode(velocity_fn, z0, num_steps, sampler)
         image = idwt_3d(*self._split_wavelet_coeffs(z_final))
         return torch.clamp(image, -1.0, 1.0)

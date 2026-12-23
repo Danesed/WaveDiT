@@ -42,7 +42,7 @@ train:
   resume_from: null
 
 sampling:
-  sampler: heun                      # heun | euler
+  sampler: multistep                 # multistep (13 evaluations) | heun | euler
 
 logging:
   wandb: true

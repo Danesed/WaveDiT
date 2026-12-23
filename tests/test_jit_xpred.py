@@ -27,6 +27,7 @@ import torch
 
 from wavedit import Config
 from wavedit.models import build_model
+from wavedit.wavelets import idwt_3d
 
 IMAGE = 32  # -> 16^3 wavelet latent; patch 8 -> 2x2 token grid
 
@@ -152,12 +153,23 @@ def test_config_roundtrip_and_validation():
         raise AssertionError(f"expected a ValueError for {bad}")
 
 
+def test_multistep_returns_the_clean_prediction():
+    print("[6] multistep sampling uses the exact slope near t = 1 ...")
+    model = build("x")
+    clean = 0.1 * torch.randn(1, 8, 16, 16, 16, generator=torch.Generator().manual_seed(3))
+    model.backbone.forward = lambda *args, **kwargs: clean
+    image = model.sample(1, {"age": 50.0}, sampler="multistep")
+    expected = idwt_3d(*model._split_wavelet_coeffs(clean)).clamp(-1.0, 1.0)
+    assert torch.allclose(image, expected, atol=1e-3), (image - expected).abs().max().item()
+
+
 def main():
     test_default_v_is_identity()
     test_exact_x_prediction_matches_target()
     test_target_unchanged_outside_clamp()
     test_train_and_sample_end_to_end()
     test_config_roundtrip_and_validation()
+    test_multistep_returns_the_clean_prediction()
     print("\nJIT X-PREDICTION TEST PASSED")
 
 

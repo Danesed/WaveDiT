@@ -52,7 +52,7 @@ train:
   resume_from: null                  # set to the PI-resized 8x8 weights-only checkpoint to warm-start
 
 sampling:
-  sampler: heun
+  sampler: multistep                 # multistep (13 evaluations) | heun | euler
   cfg_rescale: 0.7
 
 logging:
